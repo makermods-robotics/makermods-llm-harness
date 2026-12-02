@@ -7,6 +7,10 @@ It looks through the cameras, moves, reads what happened and decides again, the 
 harness makes that loop safe (every motion is checked against the table, keep-out zones and joint limits) and fast
 (the arm keeps moving while the model thinks).
 
+[Maker Arm](https://www.makermods.ai/maker-arm) · [Buy Maker Arm](https://www.makermods.ai/maker-arm-buy) · [Metal Arm](https://www.makermods.ai/metal-arm) · [Buy Metal Arm](https://www.makermods.ai/metal-arm-buy)
+
+[Operator guide](docs/OPERATING.md) · [MakerMods Lab](https://github.com/makermods-robotics/makermodslab) · [Discord](https://discord.gg/HpXj3ynhhF)
+
 ## Speed
 
 "Pick up the plastic cup and place it in the wooden tray", on a real Metal arm, driven by a coding agent
