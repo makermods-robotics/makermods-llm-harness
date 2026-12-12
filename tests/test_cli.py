@@ -266,6 +266,21 @@ def test_robot_list_show_and_check(tmp_path, capsys, monkeypatch):
     assert "PROBLEMS: arm right fault" in capsys.readouterr().out
 
 
+@pytest.mark.parametrize("degrees, expected", [(5.0, 0), (7.4, 1)])
+def test_robot_check_flags_an_arm_too_far_from_rest_to_enable(tmp_path, capsys, monkeypatch, degrees, expected):
+    class OffsetRest(SimBackend):
+        def read(self):
+            states = super().read()
+            states["left"].rest_q[0] = math.radians(degrees)
+            return states
+
+    assert main(["robot", "init", "bench", "--sim", "--arm", "metal", "--arms", "left", "right"]) == 0
+    monkeypatch.setattr(Robot, "open_backend", lambda self: OffsetRest(self.arm_infos()))
+    assert main(["robot", "check", "bench", "--out", str(tmp_path / "check")]) == expected
+    summary = capsys.readouterr().out.splitlines()[-1]
+    assert summary == ("PROBLEMS: arm left outside rest pose (shoulder_pan exceeds 5 deg)" if expected else "OK")
+
+
 def test_robot_check_reports_an_uncalibrated_arm_and_a_silent_camera(tmp_path, capsys, monkeypatch):
     class NoTopImage(Uncalibrated):
         def images(self):

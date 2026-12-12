@@ -11,10 +11,12 @@ from __future__ import annotations
 
 import pickle
 import queue
+import signal
 import struct
 import subprocess
 import sys
 import threading
+from pathlib import Path
 from typing import Optional
 
 _HEADER = struct.Struct("<I")
@@ -69,6 +71,11 @@ class CameraProcess:
             self.close()
             raise OSError(detail)
 
+    def record(self, prefix: Path, start: float) -> None:
+        """Begin recording in the helper, leaving the frame request pipe free during encoding."""
+        with self._lock:
+            _send(self._proc.stdin, ("record", prefix, start))
+
     def newest(self, max_age_s: Optional[float] = None):
         """The helper camera's newest frame, or None (none, too old, the helper has ended, or it did not answer
         within FRAME_S: it is then killed)."""
@@ -79,23 +86,28 @@ class CameraProcess:
             try:
                 _send(proc.stdin, max_age_s)
                 reply = self._reply(replies, FRAME_S)
-            except (EOFError, OSError, TimeoutError):
+            except (EOFError, OSError, TimeoutError, ValueError):
                 self._end(proc)
                 return None
         if reply is None:
             return None
         return _frame_type(self.module)(*reply)
 
+    def request_close(self) -> None:
+        """Signal EOF so every helper can finish recording before we wait for any of them."""
+        proc = self._proc
+        if proc is not None:
+            try:
+                proc.stdin.close()
+            except OSError:
+                pass
+
     def close(self) -> None:
-        """End the helper (killed after CLOSE_S); never waits for a frame request in progress, which then returns
-        None."""
+        """End the helper without waiting for a frame request. Kill it after CLOSE_S."""
+        self.request_close()
         proc, self._proc = self._proc, None
         if proc is None:
             return
-        try:
-            proc.stdin.close()
-        except OSError:
-            pass
         try:
             proc.wait(timeout=CLOSE_S)
         except subprocess.TimeoutExpired:
@@ -156,6 +168,8 @@ def _serve() -> None:
     (image, stamp, captured), or None."""
     import importlib
     import os
+    # The parent handles terminal interrupts and closes the pipe after resting the arms.
+    signal.signal(signal.SIGINT, signal.SIG_IGN)
     cpus = slow_cpus()
     if cpus and hasattr(os, "sched_setaffinity"):
         try:
@@ -170,14 +184,21 @@ def _serve() -> None:
     except Exception as e:
         _send(out, ("error", f"camera {camera_id} did not open: {e}"))
         return
+    recorder = None
     _send(out, ("ok", None))
     try:
         while True:
             try:
-                max_age = _receive(inp)
+                request = _receive(inp)
             except EOFError:
                 return
-            frame = camera.newest(max_age)
+            if isinstance(request, tuple) and request[0] == "record":
+                from .video import Recorder
+                recorder = Recorder(camera, request[1], request[2])
+                continue
+            frame = camera.newest(request)
             _send(out, None if frame is None else (frame[0], frame[1], getattr(frame, "captured", None)))
     finally:
+        if recorder is not None:
+            recorder.close()
         camera.close()

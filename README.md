@@ -82,6 +82,37 @@ llm-harness serve --robot bench      # Ctrl-C or `llm-harness op quit` rests the
 
 Keep a hand on the power switch. The harness checks every motion, but it does not see people.
 
+Real sessions record each configured camera continuously, including time between commands. Look under
+`videos/` in the printed run directory. Use `--no-record` for snapshots only.
+[Recording and playback](docs/OPERATING.md#continuous-video) covers file names and shutdown.
+
+### Metal arms on macOS
+
+Use Python 3.10 or newer. From this checkout, with Homebrew available, install the USB library for
+`gs_usb` adapters and check the devices without moving the arms.
+
+```bash
+brew install libusb
+python3 -m venv .venv
+source .venv/bin/activate
+python -m pip install -e .
+metal-arm doctor
+metal-arm ports
+metal-arm cameras list
+```
+
+Allow camera access for the app running the harness. The Mac uses `index:N` camera IDs. Verify the views
+on the Mac, since indices can change and the built-in camera can appear in the list. With a rig that
+already names the two arms and three external cameras, create a new profile with
+
+```bash
+llm-harness robot init bench --arm metal --from-rig --arms left right --cameras top left_wrist right_wrist
+llm-harness robot check bench
+```
+
+Set the measured base poses and keep-out zones in the profile and verify table and rest calibration
+before motion. Check the three image paths from `robot check` before starting the session.
+
 ## Connect an agent
 
 | Way | Command |
@@ -92,6 +123,14 @@ Keep a hand on the power switch. The harness checks every motion, but it does no
 
 Point the agent at [docs/AGENT_GUIDE.md](docs/AGENT_GUIDE.md). `llm-harness py` runs the agent's code as your user,
 without a sandbox, and works on Linux and macOS.
+
+For **GPT-6.3 Astra in Codex**, select the model in Codex and use the CLI. The simulator example above checks
+that Codex can read the camera grid, queue a motion and inspect the report. The CLI needs no model API key.
+The `--model` option on `llm-harness run` selects a model on the built-in Anthropic provider.
+
+If the arm is connected to a Jetson, run the CLI on the Jetson. The image paths it prints are on that machine.
+On a bench with two wrist cameras and an overhead camera, check the wrist labels against the overhead view
+before moving.
 
 ## Docs
 
