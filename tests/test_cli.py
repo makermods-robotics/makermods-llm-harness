@@ -210,11 +210,11 @@ def test_serve_resume_continues_the_step_count_and_read_only(serve, op, address)
     assert code == 1 and "read-only" in out
 
 
-def test_no_robot_and_no_run_to_resume(capsys):
+def test_no_robot_and_no_run_to_resume(capsys, address):
     assert main(["serve"]) == 2
     assert "robot init" in capsys.readouterr().err
     assert main(["robot", "init", "simbot", "--sim"]) == 0
-    assert main(["serve", "--resume", "--address", "unused"]) == 2
+    assert main(["serve", "--resume", "--address", address]) == 2
     assert "no earlier run of simbot" in capsys.readouterr().err
 
 
@@ -502,14 +502,14 @@ def test_rest_pose_capture_asks_unless_yes_and_refuses_a_pose_far_past_a_limit(t
     assert "shoulder_lift rests 6.0 deg past its limit" in capsys.readouterr().err
 
 
-def test_resume_refuses_another_robots_episode(tmp_path, capsys):
+def test_resume_refuses_another_robots_episode(tmp_path, capsys, address):
     assert main(["robot", "init", "simbot", "--sim"]) == 0
     assert main(["robot", "init", "other", "--sim"]) == 0
     from makermods_llm_harness.log import EpisodeLog
     log = EpisodeLog(tmp_path / "run")
     log.start("other", ["arm"], [], {}, {})
     log.close()
-    assert main(["serve", "--robot", "simbot", "--resume", str(tmp_path / "run"), "--address", "unused"]) == 2
+    assert main(["serve", "--robot", "simbot", "--resume", str(tmp_path / "run"), "--address", address]) == 2
     assert "an episode of robot 'other', not 'simbot'" in capsys.readouterr().err
 
 

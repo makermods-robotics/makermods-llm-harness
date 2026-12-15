@@ -504,9 +504,8 @@ def held_by_a_dead_program(kind="maker"):
     first.enable()
     assert first.move_to(list(model.home_q) + first.get_joint_positions()[6:], speed=3.0, timeout=10.0)
     first.detach()
+    sim.motor("shoulder_lift").torque = 1.4
     arm = importlib.import_module(f"{kind}_arm.arm").Arm(sim.config, first.backend)
-    real = arm.get_joint_torques
-    arm.get_joint_torques = lambda: [t + (1.4 if i == 1 else 0.0) for i, t in enumerate(real())]
     return arm, sim, model, rest
 
 
