@@ -6,6 +6,7 @@ Commands, actions, the safety model and the Python API in full. Start with the [
 
 | Way | Command | Who decides |
 |---|---|---|
+| Browser panel | `llm-harness ui` with a single-arm session or `llm-harness ui --sim` | the operator or agent clicking the controls |
 | A coding agent runs the CLI | `llm-harness op ...` against `llm-harness serve` | the agent (Claude Code, Codex, ...); it reads the JPEG paths |
 | A coding agent runs Python | `llm-harness py` against `llm-harness serve` | the agent, queueing actions ahead ([docs/AGENT_GUIDE.md](AGENT_GUIDE.md)) |
 | MCP tools | `llm-harness mcp --connect` | the MCP client's model; images come back inline |
@@ -57,7 +58,7 @@ CLI op, the JSON `"action"` and the MCP tool have the same name.
 | `observe` | | Fresh images and arm state. Moves nothing. |
 | `move_tool` | `xyz` [x, y, z]; `pitch_deg` (keep), `yaw_deg` (heading from the arm base to xyz), `roll_deg` (keep), `line` (true), `until`, `arm` | Straight line of the tool point to xyz (`line` false: the joints move straight to the pose). Pitch -90 points straight down, 0 horizontal. |
 | `nudge` | `dxyz` [dx, dy, dz]; `frame` `base` or `tool` (`base`), `until`, `arm` | Move the tool point by an offset, keeping its orientation. The offset is added to the last commanded tool pose while the arm holds still within 10 mm and 3 deg of it (so small nudges add up despite a standing error), else to the measured pose. |
-| `gripper` | `opening` 0 closed .. 1 open, or `"open"` / `"close"`; `arm` | The result's `grip` says where the jaws stopped and whether they hold something. |
+| `gripper` | `opening` 0 closed .. 1 open, or `"open"` / `"close"`; `arm` | The result's `grip` says where the jaws stopped and whether the closure suggests a grasp. |
 | `move_joints` | `joints_deg` {name: deg}; `relative` (false), `arm` | Named joints to angles; the others stay. |
 | `home` | `arm` | The ready pose: gripper forward, above the table. |
 | `rest` | `arm` (every arm) | Back to the rest pose along a checked path (by way of `home` when the straight path is refused), then motors off. |
@@ -94,7 +95,9 @@ llm-harness op nudge 0 0 -0.08 --until contact
 | `arms.<arm>.tool` | `xyz` (m) and `pitch_deg`, `yaw_deg`, `roll_deg`: the same angles `move_tool` takes |
 | `arms.<arm>.clearance_m` | lowest monitored point (elbow, wrist, tool point, fingertips, open-jaw tips) above the table; null without a table height |
 | `arms.<arm>.nearest_keep_out` | `name` and `distance_m` of the keep-out zone closest to any point along the arm (negative inside); null without zones |
-| `arms.<arm>.gripper` | measured opening, 0 closed .. 1 open |
+| `arms.<arm>.gripper`, `gripper_target` | measured and commanded jaw travel, 0 closed .. 1 open. The measured value can slightly exceed this range. Physical gap depends on the gripper. |
+| `arms.<arm>.motion` | during a planned jog, tool move, joint move or Home, the target, planned seconds, joint speed cap, elapsed seconds and fraction of samples sent. Settling can continue at 100%. |
+| `result.motion` | on a successful check, the planned pose and timing plus the closest joint limit at the target. A nudge includes the minimum path clearance. After execution, valid feedback adds the measured pose, world XYZ residual (target minus measured in metres), position error in metres and rotation error in degrees. |
 | `arms.<arm>.joints_deg`, `enabled`, `fault`, `temperature_c` | joints (no gripper), motors on (null when not known), fault text or null, hottest motor |
 | `cameras.<cam>.path`, `width`, `height`, `stamp`, `error` | the JPEG on disk (an absolute path), its size, when it was taken, or why there is none |
 | `cameras.<cam>.age_s`, `stale` | how old the frame was; `stale` true when no frame taken after the action ended came within 0.5 s |
@@ -249,9 +252,26 @@ thread) ends the action in progress and the ones waiting behind it; `h.step(acti
 action when `event` is set. `h.close()`, which leaving the `with` block calls, rests every arm that is on and
 returns each arm's torque outcome (`"released"`, `"always_on"` for a simulator, anything else with the reason when
 the arm may still be on); after it `step` and `observe` raise `HarnessClosed`. `session.Client()` has the same
-`observe`, `step`, `rest`, `stop` and `describe`
+`observe`, `preview`, `step`, `rest`, `stop` and `describe`
 for a running `serve`; `agent.run(target, task)` is the model loop; `actions.tools()` and `actions.SCHEMA` give the
 actions as tool definitions and as one JSON Schema.
+
+`preview()` returns arm state and the latest JPEGs in memory, even during a motion. It saves no files
+and does not count as an action. The [browser panel](../README.md#browser-controls) sends both views
+together. With the `webrtc` extra, the panel requests camera frames up to 30 times per second and
+arm state up to 10 times per second. The session accepts `"part": "frames"` or `"part": "state"`
+on a `preview` request. The panel requires matching steps and stop generations and limits the age of
+the view used for motion to one second. Stop remains available without a live view.
+Use `--address` for a custom session address and `--port` for a different loopback port (default 8765).
+
+The browser keeps up to two pending jogs locally. A continuation requires a fresh view, matching step
+and stop generation, a successful previous jog with complete feedback, no contact and a small residual
+(at most 5 mm or half the jog, whichever is smaller, and at most 2°). A continuation expires after
+15 seconds. The session's optional `min_clearance_m` on `step` restricts execution to an enabled arm
+and a non-descending base nudge. The panel requires the start and every waypoint to stay above
+100 mm or 20 mm above the slow zone, whichever is higher. The usual envelope checks also apply.
+The queue adds no motor speed. A verified fixed-point roll can use the wrist joint alone when its
+entire path preserves the tool position and pointing axis. Other turns use trajectory IK.
 
 `h.state()`, `h.look()` (one camera grid), `h.check(action)` and `h.reachable(poses)` move nothing and do not wait for
 the action in progress. `program.Program(h)` (or `Program(client)` for a session) is the object the kernel's `r` is:

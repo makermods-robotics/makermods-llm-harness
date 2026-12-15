@@ -16,13 +16,15 @@ import re
 import tempfile
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Mapping, Optional
 
 import numpy as np
 
+from ..actions import CameraImage
 from .base import ArmInfo, ArmState, ArmTarget, Backend, Frame
-from .camera_process import CameraProcess
+from .camera_process import CameraProcess, encode_preview
 
 log = logging.getLogger(__name__)
 ENABLE_SPEED = math.radians(5.0)   # rad/s until the first target: a joint resting past a limit comes inside slowly
@@ -53,6 +55,7 @@ class RealBackend(Backend):
         missing = [name for name in names if name not in arms]
         if missing:
             raise ValueError(f"no arm given for {', '.join(missing)}")
+        self.camera_sources = dict(camera_ids) if cameras is None else {}
         if cameras is None:
             cameras = {name: CameraProcess(f"{arm_type}_arm.cameras", cid) for name, cid in camera_ids.items()}
         self.group = rig.ArmGroup({name: arms[name] for name in names}, parallel=parallel)
@@ -81,6 +84,8 @@ class RealBackend(Backend):
             except Exception as e:
                 self.camera_errors[name] = f"camera {name} did not open: {e}"
 
+        self._preview_lock = threading.Lock()
+        self._preview_pool = ThreadPoolExecutor(max_workers=max(1, len(self._cameras)), thread_name_prefix="preview")
         if video_dir is not None and cameras:
             for error in self.camera_errors.values():
                 log.warning("No video: %s", error)
@@ -281,6 +286,30 @@ class RealBackend(Backend):
                                      getattr(newest, "captured", None))
         return frames
 
+    def preview_images(self) -> dict[str, CameraImage]:
+        """Request the latest JPEG from each camera in parallel, checking age when the set is ready."""
+        def preview(camera):
+            if isinstance(camera, CameraProcess):
+                return camera.preview(self.camera_max_age_s)
+            return encode_preview(camera.newest(self.camera_max_age_s))
+
+        with self._preview_lock:
+            if self._closed:
+                return {}
+            replies = list(self._preview_pool.map(preview, self._cameras.values()))
+        now = time.monotonic()
+        images = {}
+        for name, reply in zip(self._cameras, replies):
+            if reply is None:
+                continue
+            image, captured = reply
+            if captured is not None:
+                image.age_s = max(0.0, now - captured)
+                if self.camera_max_age_s is not None and image.age_s > self.camera_max_age_s:
+                    continue
+            images[name] = image
+        return images
+
     def rest(self, arm: str) -> str:
         """Torque off where the arm stands (the harness brought it to rest): "released" once every motor
         confirmed it, "holding" for an arm in a fault (not released), "unknown" when a motor did not confirm."""
@@ -342,6 +371,8 @@ class RealBackend(Backend):
                 camera.request_close()
         for camera in self._cameras.values():
             camera.close()
+        with self._preview_lock:
+            self._preview_pool.shutdown(wait=False)
         return dict(self.closed_as)
 
 

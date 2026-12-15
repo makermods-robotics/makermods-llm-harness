@@ -83,6 +83,14 @@ def test_observation_round_trips_with_and_without_images():
     assert Observation.from_dict(plain).cameras["top"].jpeg is None
 
 
+def test_observations_without_motion_or_gripper_target_still_load():
+    raw = _observation().to_dict()
+    del raw["result"]["motion"], raw["arms"]["arm"]["motion"], raw["arms"]["arm"]["gripper_target"]
+    obs = Observation.from_dict(raw)
+    assert obs.result.motion is None and obs.arms["arm"].motion is None
+    assert obs.arms["arm"].gripper_target is None
+
+
 def test_observation_text_names_result_state_and_cameras():
     text = _observation().text()
     assert text.startswith("stopped: blocked")

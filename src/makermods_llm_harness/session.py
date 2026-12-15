@@ -7,6 +7,7 @@ connection per request:
 
     {"op": "step", "action": {...}}  ->  {"ok": true, "observation": {...}}   ("images": false: no cameras)
     {"op": "observe"}                ->  {"ok": true, "observation": {...}}
+    {"op": "preview"}                ->  {"ok": true, "observation": {...}, "generation": N, "moving": bool}
     {"op": "state"}                  ->  {"ok": true, "observation": {...}}    (the arms only; no device wait)
     {"op": "look"}                   ->  {"ok": true, "path", "errors"}        (one camera grid)
     {"op": "check", "action": {...}} ->  {"ok": true, "result": {...}}         (a dry run: nothing moves)
@@ -30,7 +31,8 @@ with an HMAC under its channel's key, and the whole request frame must arrive wi
 Admission: every request that can move or queue registers with the server's gate when it is accepted, before
 any wait, and is cancelled by a stop that comes after; ``stop`` holds every arm that is on and confirms it before
 it answers, or answers the failure. ``shutdown`` enters its phase under the same gate: from then on only the
-shutdown's own rest commands the arms.
+shutdown's own rest commands the arms. A step may include a preview's ``generation`` to reject it after a stop
+and ``expected_step`` (the observation's step count) to reject it after an intervening action.
 
 A step's motion is cancelled (the arm holds) when its client's connection closes before the reply, and so are a py
 call's motions and the work it queued. A motion step not sent by a queued action stops the kernel's running action
@@ -299,7 +301,7 @@ class Ticket:
 
 class Server:
     """Answers requests for one harness, each connection on its own thread, so ``stop`` and ``status`` are
-    answered while an action runs. ``say`` gets one line per request.
+    answered while an action runs. ``say`` gets one line per request except live previews.
 
     The owner ends it with ``shutdown()`` (its phase starts: nothing admitted earlier moves any more, every arm
     that is on holds, the kernel's process and queue worker end; ``shutdown_problems`` lists what could not be
@@ -594,7 +596,7 @@ class Server:
             reply = {"ok": True, **self._run(op, request, conn, channel)}
         except Exception as e:
             reply = {"ok": False, "error": str(e) if isinstance(e, SessionError) else f"{type(e).__name__}: {e}"}
-        if self.say:
+        if self.say and op != "preview":
             try:                          # the log line is best-effort: it never changes the reply
                 what = op
                 if "observation" in reply:
@@ -612,6 +614,22 @@ class Server:
         h = self.harness
         if op == "step":
             return self._step(request, conn, channel)
+        if op == "preview":
+            with self._gate:
+                generation = self._generation
+            with self._work_lock:
+                moving = bool(self._moving)
+            self._enter(self._work)
+            try:
+                if request.get("part") == "frames":
+                    obs = Observation(h.steps, time.time(), {}, h.preview_images())
+                elif request.get("part") == "state":
+                    obs = h.state()
+                else:
+                    obs = h.preview()
+            finally:
+                self._leave(self._work)
+            return {"observation": obs.to_dict(images=True), "generation": generation, "moving": moving}
         if op == "observe":
             self._enter(self._work)
             try:
@@ -674,10 +692,19 @@ class Server:
                 kernel = self._kernel
             queue = kernel.queue_status() if kernel is not None else {"running": None, "waiting": []}
             queue = {"running": queue["running"], "waiting": queue["waiting"]}
-            return {"robot": h.robot_name, "arms": list(h.models), "cameras": list(h.cameras), "steps": h.steps,
-                    "run_dir": str(h.log.run_dir) if h.log else None, "read_only": h.read_only,
-                    "busy": moving or queue["running"] is not None or bool(queue["waiting"]), "queue": queue,
-                    "kernel": KERNEL_AVAILABLE}
+            status = {"robot": h.robot_name, "arms": list(h.models), "cameras": list(h.cameras), "steps": h.steps,
+                      "run_dir": str(h.log.run_dir) if h.log else None, "read_only": h.read_only,
+                      "busy": moving or queue["running"] is not None or bool(queue["waiting"]), "queue": queue,
+                      "kernel": KERNEL_AVAILABLE}
+            if request.get("panel") and channel == "operator":
+                sources = getattr(h.backend, "camera_sources", {})
+                status["sources"] = {n: cid if cid.startswith("usb:") else
+                                     "id-" + hashlib.sha256(cid.encode()).hexdigest()[:12]
+                                     for n, cid in sources.items()}
+                status["base_yaw"] = {n: m.info.base_yaw for n, m in h.models.items()}
+                status["limits"] = {k: getattr(h.config, k) for k in ("max_speed_deg_s", "slow_speed_deg_s",
+                                                                      "slow_zone_m", "max_excursion_deg")}
+            return status
         if op == "quit":
             self.shutdown()
             if self.on_quit is not None:
@@ -688,8 +715,8 @@ class Server:
                 raise SessionError("the session is shutting down but has not finished resting the arms; watch "
                                    "the terminal that runs it")
             return {"arms": self._outcomes}
-        raise SessionError(f"unknown op {op!r}; expected step, observe, state, look, check, reachable, py, describe, "
-                           "stop, status or quit")
+        raise SessionError(f"unknown op {op!r}; expected step, observe, preview, state, look, check, reachable, "
+                           "py, describe, stop, status or quit")
 
     def _enter(self, *sets) -> None:
         with self._work_lock:
@@ -710,6 +737,9 @@ class Server:
             raise SessionError(f"{MAX_QUEUED} actions are already running or waiting; try again")
         try:
             ticket = self.admit()
+            if request.get("generation", ticket.generation) != ticket.generation:
+                ticket.done()
+                raise SessionError("The session stopped after this preview. Check the arm before moving.")
             token = request.get("token") if channel == "kernel" else None
             kernel = self._kernel
             admitted = True
@@ -726,10 +756,14 @@ class Server:
             watcher = threading.Thread(target=_watch_hangup, args=(conn, ticket.cancel), daemon=True)
             watcher.start()
             try:
-                if kernel is not None and _moves(request["action"]) and (token is None or kernel.is_cell(token)):
+                expected = request.get("expected_step")
+                if (kernel is not None and _moves(request["action"]) and (token is None or kernel.is_cell(token))
+                        and (expected is None or expected == self.harness.steps)):
                     kernel.interrupt()
                 obs = self.harness.step(request["action"], cancel=ticket.cancel,
-                                        images=request.get("images", True) is not False)
+                                        images=request.get("images", True) is not False,
+                                        expected_step=expected,
+                                        min_clearance_m=request.get("min_clearance_m"))
             finally:
                 done = ticket.cancel.is_set()
                 ticket.cancel.set()
@@ -848,6 +882,9 @@ class Client:
 
     def observe(self) -> Observation:
         return Observation.from_dict(self.request("observe")["observation"])
+
+    def preview(self) -> Observation:
+        return Observation.from_dict(self.request("preview")["observation"])
 
     def step(self, action: Union[Action, dict, str], cancel: Optional[threading.Event] = None,
              images: bool = True) -> Observation:

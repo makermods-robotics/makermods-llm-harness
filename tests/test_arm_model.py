@@ -3,9 +3,11 @@ import math
 import numpy as np
 import pytest
 
+from makermods_llm_harness.actions import MoveTool
 from makermods_llm_harness.arm_model import (GRIPPERS, POSE_TOL_DEG, POSE_TOL_M, ArmModel, Gripper, Unreachable,
                                              angles_from_rotation, pose_error, resample, rotation_from_angles)
 from makermods_llm_harness.backends.base import ArmInfo
+from makermods_llm_harness.safety import MoveRejected
 
 RATE = 25.0
 SPEED = math.radians(20)
@@ -145,6 +147,82 @@ def test_joint_path_ends_on_goal_within_speed():
     assert np.array_equal(path[-1], q1)
     assert np.max(np.abs(np.diff(np.vstack([q0, path]), axis=0))) <= SPEED / RATE
     assert len(m.plan_joint_path(q0, q0, SPEED, RATE)) >= 1
+
+
+@pytest.mark.parametrize("arm_type", TYPES)
+@pytest.mark.parametrize("degrees", [-30, 30])
+def test_pure_roll_turns_only_the_wrist_in_the_requested_direction(arm_type, degrees):
+    m = model(arm_type, (0.3, -0.1, 0.02), math.radians(-30))
+    q = m.home_q
+    xyz, p, y, r = m.tool_angles(q)
+    goal = m.pose_from_angles(xyz, p, y, r + math.radians(degrees))
+    path = m.plan_tool_path(q, goal, SPEED, RATE)
+    assert np.all(path[:, :-1] == q[:-1])
+    assert np.max(np.abs(np.diff(np.vstack([q, path]), axis=0))) <= SPEED / RATE
+    poses = np.array([m.tool_pose(row) for row in path])
+    assert np.allclose(poses[:, :3, 2:], goal[:3, 2:], atol=1e-10, rtol=0)
+    assert np.allclose(poses[-1], goal, atol=1e-10, rtol=0)
+
+
+@pytest.mark.parametrize("speed", [5, 20])
+def test_rounded_observation_roll_uses_wrist_timing_even_at_large_reach(speed):
+    m = model()
+    q = np.radians([37, -134.2, 139, -97.6, -3.9, 52.1])
+    xyz, p, y, r = m.tool_angles(q)
+    angles = np.round(np.degrees([p, y, r]), 1) + [0, 0, 30]
+    goal = m.pose_from_angles(np.round(xyz, 4), *np.radians(angles))
+    path = m.plan_tool_path(q, goal, math.radians(speed), RATE)
+    assert len(path) / RATE <= 1.9 * 30 / speed + 1 / RATE
+    assert np.all(path[:, :-1] == q[:-1])
+    assert np.max(np.abs(np.diff(np.vstack([q, path]), axis=0))) <= math.radians(speed) / RATE
+    position, angle = pose_error(m.tool_pose(path[-1]), goal)
+    assert position < 0.00009 and math.degrees(angle) < 0.071
+
+
+def test_vertical_roll_obeys_the_slow_zone_and_excursion_cap(sim_harness):
+    h = sim_harness()
+    m = h.models["arm"]
+    m.set_home([0.28, 0, 0.035], -90)
+    q = m.home_q
+    xyz, p, y, r = m.tool_angles(q)
+
+    def plan(turn):
+        angles = np.round(np.degrees([p, y, r]), 1) + [0, 0, turn]
+        action = MoveTool(tuple(np.round(xyz, 4)), *angles)
+        return h._checked_path("arm", action, q)
+
+    path, speed, _ = plan(30)
+    assert np.all(path[:, :-1] == q[:-1])
+    assert speed == math.radians(h.config.slow_speed_deg_s)
+    assert np.max(np.abs(np.diff(np.vstack([q, path]), axis=0))) <= speed / h.config.rate_hz
+    with pytest.raises(MoveRejected, match="per-action limit"):
+        plan(40)
+
+
+@pytest.mark.parametrize("change", ["pitch", "yaw", "translation", "different_start"])
+def test_roll_with_another_motion_uses_trajectory_ik(change, monkeypatch):
+    m = model()
+    q = m.home_q.copy()
+    xyz, p, y, r = m.tool_angles(q)
+    if change == "pitch":
+        p += math.radians(1)
+    elif change == "yaw":
+        y += math.radians(1)
+    elif change == "translation":
+        xyz[1] += 0.001
+    else:
+        q[0] += math.radians(0.2)
+    goal = m.pose_from_angles(xyz, p, y, r + math.radians(30))
+    calls = []
+    solve = m.ik.solve
+
+    def track(*args, **kwargs):
+        calls.append(True)
+        return solve(*args, **kwargs)
+
+    monkeypatch.setattr(m.ik, "solve", track)
+    path = m.plan_tool_path(q, goal, SPEED, RATE)
+    assert calls and np.any(path[:, :-1] != q[:-1])
 
 
 def test_resample_keeps_the_last_row_and_the_speed():

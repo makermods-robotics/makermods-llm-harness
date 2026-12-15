@@ -91,6 +91,34 @@ def test_observations_carry_image_paths(serving, sim_harness, tmp_path):
     assert open(obs.cameras["top"].path, "rb").read(2) == b"\xff\xd8"
 
 
+def test_preview_returns_both_feeds_during_an_action_without_saving_or_logging(serving, sim_harness, tmp_path):
+    h = sim_harness(image_dir=tmp_path, cameras=("top", "arm_wrist"), read_only=True)
+    server, client = serving(h)
+    lines = []
+    server.say = lines.append
+    client.timeout_s = 5
+    with h._lock:  # held for the duration of a step
+        obs = client.preview()
+    assert obs.step == h.steps == 0 and "arm" in obs.arms
+    assert set(obs.cameras) == {"top", "arm_wrist"}
+    assert all(c.path is None and c.jpeg.startswith(b"\xff\xd8") for c in obs.cameras.values())
+    assert obs.cameras["top"].jpeg != obs.cameras["arm_wrist"].jpeg
+    assert not list(tmp_path.iterdir()) and not lines
+    assert client.observe().cameras["top"].path == str(tmp_path / "look-0001-top.jpg")
+
+
+def test_preview_reads_once_and_reports_frame_age_and_missing_cameras(serving, sim_harness, monkeypatch):
+    h = sim_harness(cameras=("top", "arm_wrist"))
+    _, client = serving(h)
+    top = h.backend.images()["top"]
+    top.captured = time.monotonic() - 0.3
+    frames = iter([{"top": top}])
+    monkeypatch.setattr(h.backend, "images", lambda: next(frames))
+    obs = client.preview()
+    assert obs.cameras["top"].age_s >= 0.3 and obs.cameras["top"].jpeg
+    assert obs.cameras["arm_wrist"].error == "no recent image from this camera"
+
+
 def test_rejected_action_comes_back_as_an_observation(serving):
     _, client = serving()
     obs = client.step({"action": "move_tool", "xyz": [2, 0, 0]})

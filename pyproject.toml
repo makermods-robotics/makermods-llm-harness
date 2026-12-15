@@ -24,6 +24,7 @@ llm-harness = "makermods_llm_harness.cli:main"
 mujoco = ["mujoco>=3.1"]
 mcp = ["mcp>=2"]
 agent = ["anthropic>=2"]
+webrtc = ["aiortc>=1.14,<2"]
 dev = ["pytest"]
 
 [tool.setuptools.packages.find]
@@ -31,3 +32,6 @@ where = ["src"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+
+[tool.setuptools.package-data]
+makermods_llm_harness = ["panel/*.html", "panel/*.css", "panel/*.js"]

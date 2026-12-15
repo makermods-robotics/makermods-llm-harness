@@ -1,3 +1,4 @@
+import json
 import math
 import threading
 import time
@@ -7,6 +8,7 @@ import numpy as np
 import pytest
 
 from makermods_llm_harness import Harness, Rest
+from makermods_llm_harness.actions import Observation
 from makermods_llm_harness.arm_model import ArmModel
 from makermods_llm_harness.backends.sim import SimBackend
 from makermods_llm_harness.log import EpisodeLog, read_episode
@@ -40,6 +42,7 @@ def test_scripted_pick(sim_harness, arm_type):
     obs = h.step({"action": "gripper", "opening": "close"})
     assert_done(obs)
     assert obs.arms["arm"].gripper == pytest.approx(0.5)     # the 4 cm cube in the 8 cm jaws
+    assert obs.arms["arm"].gripper_target == 0 and obs.result.grip["holding"]
     obs = h.step({"action": "nudge", "dxyz": [0, 0, 0.08]})
     assert_done(obs)
     cube = h.backend.objects[0]
@@ -148,6 +151,51 @@ def test_nudge_uses_the_frame_axes_and_keeps_orientation(sim_harness, frame):
     q1 = h.backend.read()["arm"].q_target
     assert np.allclose(model.tool_pose(q1)[:3, 3] - pose[:3, 3], axes[:, 0] * 0.03, atol=1e-3)
     assert np.allclose(model.tool_pose(q1)[:3, :3], pose[:3, :3], atol=0.01)
+
+
+def test_motion_report_matches_checked_path_and_observed_world_pose(sim_harness, monkeypatch):
+    h = sim_harness(bases={"arm": {"xyz": [0.1, 0.3, 0.02], "yaw_deg": 90}})
+    home = h.step({"action": "home"})
+    assert_done(home)
+    assert home.result.motion["progress"] == 1
+    envelope = h.envelopes["arm"]
+    checked = []
+    check = envelope.check
+
+    def capture(start, path, **kwargs):
+        check(start, path, **kwargs)
+        checked.append(np.vstack([start, path]))
+
+    monkeypatch.setattr(envelope, "check", capture)
+    jog = {"action": "nudge", "dxyz": [0.02, 0, 0.01], "speed_deg_s": 6}
+    plan = h.check(jog).motion
+    assert plan["min_clearance_m"] == np.min(envelope.clearance(checked[0]))
+    assert plan["seconds"] == round((len(checked[0]) - 1) / h.config.rate_hz, 2)
+    assert 0 < plan["speed_deg_s"] <= 6 and plan["margin_deg"] >= 0
+    assert plan["margin_joint"] in home.arms["arm"].joints_deg
+    assert "progress" not in plan and "measured" not in plan
+    live = []
+    watch = h._watch
+
+    def sample(*args, **kwargs):
+        if not live:
+            live.append(h.state().arms["arm"].motion)
+        return watch(*args, **kwargs)
+
+    monkeypatch.setattr(h, "_watch", sample)
+    obs = h.step(jog, images=False)
+    assert_done(obs)
+    motion = obs.result.motion
+    assert 0 < live[0]["progress"] < motion["progress"] == 1
+    assert 0 <= live[0]["elapsed_s"] <= motion["elapsed_s"]
+    assert live[0]["target"] == plan["target"] == motion["target"]
+    assert np.allclose(np.subtract(motion["target"]["xyz"], home.result.motion["target"]["xyz"]),
+                       [0, 0.02, 0.01], atol=0.0001)
+    assert motion["measured"] == obs.to_dict()["arms"]["arm"]["tool"]
+    assert motion["position_m"] == pytest.approx(np.linalg.norm(motion["delta_xyz_m"]), abs=0.00015)
+    assert Observation.from_dict(json.loads(obs.to_json())) == obs
+    assert obs.arms["arm"].motion is None and h.state().arms["arm"].motion is None
+    assert h.step(move((2, 0, 0))).result.motion is None
 
 
 # ── joints ──

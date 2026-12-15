@@ -243,6 +243,10 @@ def test_a_descent_that_ends_short_along_its_approach_is_stopped_with_the_shortf
     obs = h.step({"action": "nudge", "dxyz": [0, 0, -0.05]})
     assert obs.result.status == "stopped" and "short of the target along the approach" in obs.result.message
     assert obs.result.error["short_m"] == pytest.approx(0.018, abs=0.004)
+    motion = obs.result.motion
+    assert motion["delta_xyz_m"][2] == pytest.approx(-0.018, abs=0.004)
+    assert motion["measured"]["xyz"] == list(obs.arms["arm"].tool.xyz)
+    assert motion["target"]["xyz"][2] < motion["measured"]["xyz"][2]
     sagging(h, 0.006)                                           # within the contact tolerance: done, as before
     assert_done(h.step({"action": "home"}))
     obs = h.step({"action": "nudge", "dxyz": [0, 0, -0.05]})
@@ -264,6 +268,7 @@ def test_until_contact_that_ends_short_and_still_is_contact(sim_harness):
     assert_done(obs)
     assert obs.result.contact is not None and "stopped on contact at the end of the move" in obs.result.message
     assert obs.result.error["short_m"] == pytest.approx(0.018, abs=0.004)     # along the approach
+    assert obs.result.motion["measured"]["xyz"] == obs.result.contact["xyz"]
 
 
 def test_a_nudge_starts_from_the_commanded_pose_until_the_arm_is_held_elsewhere(sim_harness):

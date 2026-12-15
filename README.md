@@ -69,6 +69,60 @@ llm-harness op quit
 
 One action at a time works too: `llm-harness op home`, `llm-harness op nudge 0 0 -0.05`, `llm-harness op stop`.
 
+## Browser controls
+
+Run `llm-harness ui --sim` and open the private link it prints. The simulator starts above a red cube.
+Click **Open** and **Point down**, then click **−25** on the Z row six times to reach Z 35 mm.
+Click **Close**, lift twice with **+25** on Z, move left with **+50** on Y, then open to drop the cube.
+Those heights apply only to this demo.
+
+For a calibrated single-arm session, run `llm-harness ui` on the same machine as `llm-harness serve`.
+The panel shows both cameras, the tool pose, table clearance and measured jaw opening. The camera names
+default to `top` and `<arm>_wrist` (or `wrist`). Use `--top` and `--wrist` for other names.
+
+**Check cameras** shows the configured sources. The robot profile, arm key and camera names are
+independent labels. Verify the physical mounts with motors off. The panel shows raw frames. Set
+the top view's base directions and the wrist view's tool directions only if known. Click between
+the wrist image's jaw tips to mark their midpoint. A fisheye view changes with depth, so this is
+a visual aid. Guides reset on reload. The simulator supplies its own axes and grid spacing.
+
+Each signed button sends its displayed number of millimetres or degrees. Use **Preview** to check
+Point down or a signed offset (up to 150 mm or 180°) without moving. Review the target, time and
+nearest joint limit before clicking **Move**. A rejected target can offer a smaller checked step.
+The harness plans again from live state before moving. **Auto** uses the allowed joint speeds.
+The 5 and 10°/s options can further limit jogs and rotations. The near-table speed limit still applies.
+
+For unobstructed travel, **Queue in clear space** accepts up to two extra X, Y or Z+ presses during
+one jog. The predicted XYZ is approximate. Each step needs new images, arm feedback and a checked
+path above the queue clearance threshold. The harness cannot see the bottle or tray in its table
+model. Use single steps near objects. Lost feedback pauses pending moves for manual resumption.
+**Clear pending** discards future presses and lets the current jog finish. **Stop** also interrupts
+the active move. Closing the tab discards unsent presses. If the panel detects the move's HTTP connection
+closing, it requests cancellation of that move. Use **Stop** and verify the hold before leaving the panel.
+
+For a Jetson, run both commands from this checkout on the Jetson in separate terminals. This example
+uses the single-arm `bench` profile configured below.
+
+```bash
+llm-harness serve --robot bench
+llm-harness ui --top top --wrist left_wrist
+```
+
+From the computer running the browser, forward the port with `ssh -N -L 8765:127.0.0.1:8765 user@jetson`
+using the Jetson's SSH login. Use the same port at both ends. Open the loopback link printed by the panel, including
+the private key after `#`. Anyone with the link and access to that port can control the arm.
+
+For faster previews, install `python -m pip install -e ".[webrtc]"` in the environment running
+`llm-harness ui`. Both cameras then use encrypted WebRTC over UDP when the browser can reach the
+panel host directly. No external relay is configured. The camera labels show the transport and the
+number of distinct frames received per second. If UDP is unavailable, pictures fall back to HTTP
+over TCP. Commands, including Stop, always use the loopback HTTP connection.
+
+Use one controller at a time. Check the workspace and keep the physical power switch within reach.
+When motors are off, **Home** enables the arm and moves it to its ready pose. **Stop** or **Esc** requests
+a hold through the session. Closing the tab leaves the session running.
+Release the object, click **Rest** and confirm the motors are off before ending the session.
+
 ## On a real arm
 
 Set the arm up with its SDK first (`metal-arm rig init --detect`, `metal-arm scan`). Then:

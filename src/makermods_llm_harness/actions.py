@@ -329,14 +329,18 @@ class Result:
     measured tool pose ended from the requested one, ``{"position_m", "angle_deg", "short_m"}`` (``short_m``: how far
     short of the target along the approach, negative past it). ``contact``: a move with
     until "contact" that ended on contact, ``{"xyz", "short_m"}`` (where the tool point stopped, how far short of
-    the target). ``grip``: after a gripper action, ``{"opening", "target", "holding"}`` (the measured and the
-    requested opening, and whether the jaws stopped on something)."""
+    the target). ``grip``: the measured and requested opening, whether the jaws settled and whether the
+    closing motion suggests a grasp. ``motion``: the checked tool target, joint speed cap, nominal path
+    duration and nearest joint limit at the goal. Execution adds elapsed time, the fraction of path samples
+    sent and, with valid feedback, the measured pose and residual (delta_xyz_m is target minus measured
+    in world coordinates)."""
     status: str = "done"
     message: str = ""
     action: Optional[dict[str, Any]] = None
     error: Optional[dict[str, float]] = None
     contact: Optional[dict[str, Any]] = None
     grip: Optional[dict[str, Any]] = None
+    motion: Optional[dict[str, Any]] = None
 
     @property
     def ok(self) -> bool:
@@ -362,6 +366,8 @@ class ArmObservation:
     fault: Optional[str] = None
     temperature_c: Optional[float] = None
     nearest_keep_out: Optional[dict[str, Any]] = None   # {"name", "distance_m"}: the closest zone; None without zones
+    gripper_target: Optional[float] = None
+    motion: Optional[dict[str, Any]] = None           # checked path and progress while executing
 
 
 @dataclass

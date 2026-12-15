@@ -19,10 +19,29 @@ import threading
 from pathlib import Path
 from typing import Optional
 
+from ..actions import CameraImage
+
 _HEADER = struct.Struct("<I")
 START_S = 10.0          # longest wait for the helper to open its camera
 FRAME_S = 1.0           # longest wait for a frame
 CLOSE_S = 1.0           # longest wait for the helper to end once asked to; then it is killed
+
+
+def encode_preview(frame) -> Optional[tuple[CameraImage, Optional[float]]]:
+    """Encode the SDK's BGR pixels before crossing the process boundary."""
+    if frame is None:
+        return None
+    import cv2
+    image, stamp = frame
+    try:
+        ok, jpeg = cv2.imencode(".jpg", image, [cv2.IMWRITE_JPEG_QUALITY, 62])
+    except cv2.error:
+        return None
+    if not ok:
+        return None
+    height, width = image.shape[:2]
+    preview = CameraImage(stamp=float(stamp), width=width, height=height, jpeg=jpeg.tobytes())
+    return preview, getattr(frame, "captured", None)
 
 
 def _send(stream, obj) -> None:
@@ -79,19 +98,23 @@ class CameraProcess:
     def newest(self, max_age_s: Optional[float] = None):
         """The helper camera's newest frame, or None (none, too old, the helper has ended, or it did not answer
         within FRAME_S: it is then killed)."""
+        reply = self._request(max_age_s)
+        return None if reply is None else _frame_type(self.module)(*reply)
+
+    def preview(self, max_age_s: Optional[float] = None) -> Optional[tuple[CameraImage, Optional[float]]]:
+        return self._request(("preview", max_age_s))
+
+    def _request(self, request):
         with self._lock:
             proc, replies = self._proc, self._replies
             if proc is None or proc.poll() is not None:
                 return None
             try:
-                _send(proc.stdin, max_age_s)
-                reply = self._reply(replies, FRAME_S)
+                _send(proc.stdin, request)
+                return self._reply(replies, FRAME_S)
             except (EOFError, OSError, TimeoutError, ValueError):
                 self._end(proc)
                 return None
-        if reply is None:
-            return None
-        return _frame_type(self.module)(*reply)
 
     def request_close(self) -> None:
         """Signal EOF so every helper can finish recording before we wait for any of them."""
@@ -164,8 +187,7 @@ def slow_cpus(sysfs: str = "/sys/devices/system/cpu") -> Optional[set[int]]:
 
 
 def _serve() -> None:
-    """The helper: open the camera named on stdin, then answer each request (a max age) with the newest frame as
-    (image, stamp, captured), or None."""
+    """Open the camera named on stdin and handle recording, raw frame and JPEG preview requests."""
     import importlib
     import os
     # The parent handles terminal interrupts and closes the pipe after resting the arms.
@@ -195,6 +217,9 @@ def _serve() -> None:
             if isinstance(request, tuple) and request[0] == "record":
                 from .video import Recorder
                 recorder = Recorder(camera, request[1], request[2])
+                continue
+            if isinstance(request, tuple) and request[0] == "preview":
+                _send(out, encode_preview(camera.newest(request[1])))
                 continue
             frame = camera.newest(request)
             _send(out, None if frame is None else (frame[0], frame[1], getattr(frame, "captured", None)))

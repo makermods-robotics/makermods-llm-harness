@@ -20,7 +20,8 @@ import numpy as np
 
 from .actions import (MIN_SPEED_DEG_S, Action, ActionError, ArmObservation, CameraImage, Gripper, Home, MoveJoints,
                       MoveTool, Nudge, Observation, Observe, Rest, Result, ToolPose, Wait, action_to_dict, parse_action)
-from .arm_model import ArmModel, Unreachable, limit_ticks, pose_error, resample, rotation_from_angles
+from .arm_model import (ArmModel, Unreachable, angles_from_rotation, limit_ticks, pose_error, resample,
+                        rotation_from_angles)
 from .backends.base import OFF, ArmState, ArmTarget, Backend
 from .log import EpisodeLog
 from .robot import Robot, load as load_robot
@@ -92,6 +93,36 @@ class _Outcome(Exception):
         self.result = result
 
 
+def _pose_report(pose: np.ndarray) -> dict:
+    pitch, yaw, roll = angles_from_rotation(pose[:3, :3])
+    return {"xyz": [round(float(v), 4) for v in pose[:3, 3]], "pitch_deg": round(math.degrees(pitch), 1),
+            "yaw_deg": round(math.degrees(yaw), 1), "roll_deg": round(math.degrees(roll), 1)}
+
+
+class _Motion:
+    def __init__(self, model, path, speed, goal, rate):
+        self.model = model
+        self.goal = model.tool_pose(path[-1]) if goal is None else goal
+        room = np.minimum(path[-1] - model.lo, model.hi - path[-1])
+        j = int(np.argmin(room))
+        self.ticks = len(path)
+        self.plan = {"target": _pose_report(self.goal), "seconds": round(self.ticks / rate, 2),
+                     "speed_deg_s": round(math.degrees(speed), 2), "margin_deg": round(math.degrees(room[j]), 1),
+                     "margin_joint": model.joint_names[j]}
+        self.sent = 0
+        self.start = time.monotonic()
+
+    def report(self, state: Optional[ArmState] = None) -> dict:
+        report = dict(self.plan, elapsed_s=round(time.monotonic() - self.start, 2), progress=self.sent / self.ticks)
+        if state is not None and state.enabled is True and not state.fault and np.all(np.isfinite(state.q)):
+            measured = self.model.tool_pose(state.q)
+            position, angle = pose_error(measured, self.goal)
+            delta = self.goal[:3, 3] - measured[:3, 3]
+            report.update(measured=_pose_report(measured), delta_xyz_m=delta.tolist(),
+                          position_m=position, angle_deg=math.degrees(angle))
+        return report
+
+
 class _Serialized:
     """The backend with each method call made under ``lock``, so reads from other threads fall between ticks."""
 
@@ -111,7 +142,7 @@ class _Serialized:
 
 class Harness:
     """Drives a backend from actions. ``step`` and ``observe`` may be called from several threads (they run
-    one at a time); ``stop`` may be called at any time to end the action in progress. ``state``, ``look``,
+    one at a time); ``stop`` may be called at any time to end the action in progress. ``state``, ``preview``, ``look``,
     ``check`` and ``reachable`` move nothing and do not wait for the action in progress."""
 
     def __init__(self, backend: Backend, *, robot_name: str = "robot", table_z: Optional[dict] = None,
@@ -147,6 +178,7 @@ class Harness:
         self._released: dict[str, str] = {}               # backend.rest() outcome per arm, read by close()
         self._commanded: dict[str, tuple[np.ndarray, np.ndarray]] = {}   # tool pose and joints of the last done motion
         self._heading: dict[str, tuple[np.ndarray, Optional[np.ndarray]]] = {}   # end joints and pose of a motion
+        self._motion: Optional[_Motion] = None
         self._ending: dict[str, tuple] = {}     # a contact move's end: (stillness window, last q, planned tool path)
         self._closed = False
         if log:
@@ -207,14 +239,18 @@ class Harness:
             return self._observe(Result(), f"look-{self._looks:04d}")
 
     def step(self, action: Union[Action, dict, str], cancel: Optional[threading.Event] = None,
-             images: bool = True) -> Observation:
+             images: bool = True, *, expected_step: Optional[int] = None,
+             min_clearance_m: Optional[float] = None) -> Observation:
         """Run one action and observe. A malformed, refused or failed action comes back in ``result``. Setting
         ``cancel`` ends this action (the arm holds where it is), as ``stop()`` does. Without ``images`` the
-        observation has the arms only, and no camera is read."""
+        observation has the arms only. Give ``expected_step`` to reject a command based on an outdated view.
+        A minimum clearance restricts dispatch to an enabled arm nudging in clear space."""
         stops = self._stops
         with self._lock:
             if self._closed:
                 raise HarnessClosed("the harness is closed")
+            if expected_step is not None and expected_step != self.steps:
+                return self._observe(Result("rejected", "Another action ran. Check the latest view."), images=False)
             self._abort = abort = cancel if cancel is not None else threading.Event()
             if stops != self._stops:            # stop() also ends the actions that were waiting
                 abort.set()
@@ -225,10 +261,12 @@ class Harness:
                     result = Result("rejected", str(e), action if isinstance(action, dict) else None)
                 else:
                     result = Result("stopped", "stopped on request before it started.") if abort.is_set() \
-                        else self._logged(act)
+                        else self._logged(act, min_clearance_m)
                     result.action = action_to_dict(act)
                 self.steps += 1
-                obs = self._observe(result, f"step-{self.steps:04d}", fresh_after=time.monotonic(), images=images)
+                finished, self._motion = self._motion, None
+                obs = self._observe(result, f"step-{self.steps:04d}", fresh_after=time.monotonic(), images=images,
+                                    finished=finished)
                 if self.log:
                     try:
                         self.log.step(result.action, obs.to_dict())
@@ -236,6 +274,7 @@ class Harness:
                         result.message = f"{result.message} (not recorded in the episode log: {e})".lstrip()
                 return obs
             finally:
+                self._motion = None
                 self._abort = None
 
     def rest(self, arm: Optional[str] = None) -> Observation:
@@ -352,7 +391,21 @@ class Harness:
         """The arms now, without images; does not wait for the action in progress."""
         if self._closed:
             raise HarnessClosed("the harness is closed")
-        return self._observe(Result(), "", images=False)
+        return self._observe(Result(), images=False)
+
+    def preview(self) -> Observation:
+        """Arm state and each camera's latest JPEG, without saving files or waiting for a move to finish."""
+        obs = self.state()
+        obs.cameras = self.preview_images()
+        return obs
+
+    def preview_images(self) -> dict[str, CameraImage]:
+        """Read only the cameras. Independent camera helpers can stream between motor updates."""
+        if self._closed:
+            raise HarnessClosed("the harness is closed")
+        if hasattr(self.backend, "preview_images"):
+            return self.backend.preview_images()
+        return self._camera_images()
 
     def look(self) -> dict:
         """One labelled grid of every camera's newest image, captured after this call: ``{"path", "jpeg",
@@ -492,14 +545,14 @@ class Harness:
         self.close()
 
     # ── actions ──
-    def _logged(self, act: Action) -> Result:
+    def _logged(self, act: Action, min_clearance_m: Optional[float] = None) -> Result:
         """The action, recorded in the episode log before anything moves."""
         if self.log:
             try:
                 self.log.write("action", step=self.steps + 1, action=action_to_dict(act))
             except (OSError, ValueError) as e:
                 return Result("rejected", f"the episode log could not be written ({e}); nothing moved.")
-        return self._guarded(lambda: self._dispatch(act), hold=True)
+        return self._guarded(lambda: self._dispatch(act, min_clearance_m), hold=True)
 
     def _guarded(self, run, hold: bool = False) -> Result:
         """``run()``'s result, a refusal as rejected, and any other error as a fault; with ``hold`` (something may
@@ -517,7 +570,12 @@ class Harness:
                 message += f". {problem}." if problem else ". Every arm that is on holds where it is."
             return Result("fault", message)
 
-    def _dispatch(self, act: Action) -> Result:
+    def _dispatch(self, act: Action, min_clearance_m: Optional[float] = None) -> Result:
+        if min_clearance_m is not None:
+            if (not isinstance(act, Nudge) or act.frame != "base" or act.dxyz[2] < 0 or act.until
+                    or type(min_clearance_m) not in (float, int) or not math.isfinite(min_clearance_m)
+                    or min_clearance_m <= 0):
+                raise MoveRejected("Clear-space moves require a non-descending base nudge and positive clearance.")
         if isinstance(act, Observe):
             return Result()
         if isinstance(act, Wait):
@@ -531,6 +589,8 @@ class Harness:
         model, env = self.models[name], self.envelopes[name]
         env.require_table()
         state = self._usable(name)
+        if min_clearance_m is not None and not state.enabled:
+            raise MoveRejected("The arm is off. Check the workspace before using Home.")
         if isinstance(act, Gripper):
             self._gripper_check(name, state, act.opening)
             return self._gripper(name, self._ready(name, state), act.opening)
@@ -553,8 +613,13 @@ class Harness:
                                    "command, more than the tracking tolerance; move it (or home) first.")
         path, speed, goal = self._checked_path(name, act, start, self._commanded_pose(name, state),
                                                measured=state.q if held is not None else None)
+        if min_clearance_m is not None:
+            clearance = env.clearance(np.vstack([start, path]))
+            if clearance is None or not np.all(np.isfinite(clearance) & (clearance > min_clearance_m)):
+                raise MoveRejected("Path too close to the table for queued travel. Use single steps.")
         self._commanded.pop(name, None)
         contact = getattr(act, "until", None) == "contact"
+        self._motion = _Motion(model, path, speed, goal, self.config.rate_hz)
         self._heading[name] = (path[-1], goal)
         try:
             result = self._execute(name, state.q, path, speed, state.gripper_target,
@@ -602,9 +667,14 @@ class Harness:
             self._gripper_check(name, state, act.opening)
             return Result(message="dry run: it would pass the checks; nothing moved.")
         q0, commanded = self._check_start(name, state)
-        path, _, _ = self._checked_path(name, act, q0, commanded)
+        path, speed, goal = self._checked_path(name, act, q0, commanded)
+        motion = _Motion(self.models[name], path, speed, goal, self.config.rate_hz)
+        if isinstance(act, Nudge):
+            clearance = self.envelopes[name].clearance(np.vstack([q0, path]))
+            if clearance is not None and np.all(np.isfinite(clearance)):
+                motion.plan["min_clearance_m"] = float(np.min(clearance))
         return Result(message=f"{name}: dry run: it would pass the checks and take about "
-                              f"{len(path) / self.config.rate_hz:.1f} s; nothing moved.")
+                              f"{len(path) / self.config.rate_hz:.1f} s; nothing moved.", motion=motion.plan)
 
     def _check_start(self, name: str, state: Optional[ArmState] = None) -> tuple[np.ndarray, Optional[np.ndarray]]:
         """Joints and commanded tool pose a check of the next motion starts from: where the arm's running
@@ -674,9 +744,8 @@ class Harness:
         tolerance = self.config.contact_tolerance_m
         if result.ok and not contact and short is not None and short > tolerance:
             held = self._hold(name, f"{name}: ended {short * 1000:.0f} mm short of the target along the approach "
-                                    f"({position * 1000:.0f} mm and {math.degrees(angle):.1f} deg from it). It may "
-                                    "rest on something, or the arm sags there: the arm holds where it is. Aim "
-                                    f"{short * 1000:.0f} mm further, or move with until contact.")
+                                    f"({position * 1000:.0f} mm and {math.degrees(angle):.1f} deg from it). "
+                                    "Holding. Check for an obstruction or sag before another move.")
             held.error = dict(result.error, ended_short=True) if held.status == "stopped" else result.error
             return held
         if result.ok and (position > ARRIVAL_TOL_M or math.degrees(angle) > ARRIVAL_TOL_DEG):
@@ -1029,6 +1098,8 @@ class Harness:
                     return self._hold(name, f"{name}: stopped on request; the arm holds where it is.")
                 sent[t + 1] = clock
                 self._dev.step({name: ArmTarget(ext[t + 1], gripper, speed)}, self._dt)
+                if self._motion is not None and t < len(path):
+                    self._motion.sent = t + 1
             while sent[first + 1] < sent[t + 1] - cfg.tracking_lag_s - 1e-9:
                 first += 1
             state = self._watch(name, ext[first + 1:t + 2], floor, rest, zones, track=tools is None)
@@ -1234,10 +1305,12 @@ class Harness:
         grip = {"opening": round(last, 3), "target": opening, "holding": verdict == "holding",
                 "settled": verdict is not None}
         if verdict == "reached":
-            return Result(message=f"{name}: the jaws closed to {last:.2f} on nothing." if closing else "", grip=grip)
+            message = (f"{name}: no grasp detected at {last:.0%} open. The jaws may have closed on nothing. "
+                       "Check both views for clearance before reopening.") if closing else ""
+            return Result(message=message, grip=grip)
         if verdict == "holding":
-            return Result(message=f"{name}: the jaws stopped at {last:.2f} (asked {opening:.2f}): they hold "
-                                  "something.", grip=grip)
+            return Result(message=f"{name}: the jaws stopped at {last:.0%} open (asked {opening:.0%}). "
+                                  "They may hold something. Verify the grasp before carrying.", grip=grip)
         settled = change(GRIP_STILL_S)
         if settled is None or settled >= GRIP_STILL:
             why = f"were still moving at the {GRIPPER_S:g} s limit (undetermined)"
@@ -1401,19 +1474,24 @@ class Harness:
                 raise MoveRejected(f"{refusal} Nothing moved: lift the arm, then rest again.") from None
 
     # ── observation ──
-    def _observe(self, result: Result, label: str, fresh_after: Optional[float] = None,
-                 images: bool = True) -> Observation:
-        """The arms and (with ``images``) one image per camera. With ``fresh_after`` (a monotonic time), waits up
-        to FRESH_FRAME_S for frames captured after it; an older frame is marked stale. Camera and disk errors go
-        in the cameras."""
+    def _observe(self, result: Result, label: Optional[str] = None, fresh_after: Optional[float] = None,
+                 images: bool = True, finished: Optional[_Motion] = None) -> Observation:
+        """The arms and (with ``images``) one image per camera, saved only with a label. Wait up to FRESH_FRAME_S
+        for frames newer than the monotonic time ``fresh_after`` when given. Mark older frames stale and report
+        camera and disk errors per camera."""
         try:
             states = self._dev.read()
         except Exception as e:
             states = {}
             result.message = f"{result.message} (the arm state could not be read: {type(e).__name__}: {e})".lstrip()
         arms = {name: self._arm_observation(name, states[name]) for name in self.models if name in states}
-        if not images:
-            return Observation(self.steps, round(time.time(), 3), arms, {}, result)
+        if finished:
+            state = states.get(finished.model.name) if result.status != "fault" else None
+            result.motion = finished.report(state)
+        cameras = self._camera_images(label, fresh_after) if images else {}
+        return Observation(self.steps, round(time.time(), 3), arms, cameras, result)
+
+    def _camera_images(self, label=None, fresh_after=None):
         frames, error = self._frames(fresh_after)
         cameras = {}
         now = time.monotonic()
@@ -1430,7 +1508,7 @@ class Harness:
                 cameras[cam] = CameraImage(stamp=frame.stamp, error="the image could not be encoded")
                 continue
             jpeg, path, problem = buf.tobytes(), None, None
-            if self.image_dir is not None:
+            if label is not None and self.image_dir is not None:
                 try:
                     (self.image_dir / f"{label}-{cam}.jpg").write_bytes(jpeg)
                     path = str(self.image_dir / f"{label}-{cam}.jpg")
@@ -1438,7 +1516,7 @@ class Harness:
                     problem = f"the image could not be saved: {e}"
             height, width = frame.image.shape[:2]
             cameras[cam] = CameraImage(frame.stamp, width, height, path, jpeg, problem, age, stale)
-        return Observation(self.steps, round(time.time(), 3), arms, cameras, result)
+        return cameras
 
     def _frames(self, after: Optional[float]) -> tuple[dict, Optional[str]]:
         try:
@@ -1453,6 +1531,7 @@ class Harness:
 
     def _arm_observation(self, name: str, state: ArmState) -> ArmObservation:
         model = self.models[name]
+        motion = self._motion
         xyz, pitch, yaw, roll = model.tool_angles(state.q)
         clearance = self.envelopes[name].clearance(state.q)
         nearest = self.envelopes[name].nearest_keep_out(state.q)
@@ -1463,7 +1542,9 @@ class Harness:
                      round(math.degrees(yaw), 1), round(math.degrees(roll), 1)),
             None if clearance is None else round(float(clearance), 4),
             state.enabled, state.fault, None if state.temperature is None else round(float(state.temperature), 1),
-            None if nearest is None else {"name": nearest[0], "distance_m": round(nearest[1], 4)})
+            None if nearest is None else {"name": nearest[0], "distance_m": round(nearest[1], 4)},
+            gripper_target=round(float(state.gripper_target), 3) if math.isfinite(state.gripper_target) else None,
+            motion=motion.report() if motion and motion.model is model else None)
 
     # ── prompt material ──
     def describe(self) -> str:

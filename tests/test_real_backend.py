@@ -223,6 +223,24 @@ def test_images_are_rgb_and_stale_frames_are_left_out():
     assert cameras["top"].closed == 1 and cameras["broken"].closed == 0
 
 
+def test_preview_reads_together_and_checks_age_after_encoding():
+    both = threading.Barrier(2, timeout=2)
+
+    class PairedCamera(FakeCamera):
+        def newest(self, max_age_s=None):
+            both.wait()
+            return super().newest()
+
+    arm, _ = importlib.import_module("metal_arm.testing").simulated_arm()
+    cameras = {"top": PairedCamera(), "old": PairedCamera(age=5), "broken": FakeCamera(fails=True)}
+    backend = RealBackend("metal", {}, {}, [ArmInfo("arm")], arms={"arm": arm}, cameras=cameras)
+    try:
+        assert set(backend.preview_images()) == {"top"}
+    finally:
+        backend.close()
+    assert backend.preview_images() == {}
+
+
 def test_close_leaves_an_enabled_arm_holding_with_torque_on(rig):
     backend, sim, camera = rig
     backend.enable("arm")
@@ -588,6 +606,8 @@ class Camera:
             return None
         if self.id == "stalls":
             time.sleep(3600)
+        if self.id == "red":
+            return Frame(np.full((480, 640, 3), (0, 0, 255), np.uint8), time.time(), time.monotonic())
         return Frame(np.full((4, 6, 3), 7, np.uint8), time.time(), time.monotonic())
 
     def close(self):
@@ -618,7 +638,32 @@ def test_cameras_built_from_ids_run_in_a_helper_process(tmp_path, monkeypatch):
         CameraProcess("fake_cameras", "broken").open()
 
 
-@pytest.mark.parametrize("then", ["wait", "close"])
+def test_preview_from_helpers_preserves_bgr_colors_and_snapshot_access(tmp_path, monkeypatch):
+    import cv2
+    from makermods_llm_harness.backends.camera_process import CameraProcess
+    (tmp_path / "fake_cameras.py").write_text(FAKE_CAMERAS)
+    monkeypatch.setenv("PYTHONPATH", str(tmp_path))
+    monkeypatch.syspath_prepend(str(tmp_path))
+    arm, _ = importlib.import_module("maker_arm.testing").simulated_arm()
+    cameras = {"wrist": CameraProcess("fake_cameras", "red"), "top": CameraProcess("fake_cameras", "old")}
+    backend = RealBackend("maker", {}, {}, [ArmInfo("arm", "maker")], arms={"arm": arm}, cameras=cameras)
+    try:
+        images = backend.preview_images()
+        assert set(images) == {"wrist"}
+        image = images["wrist"]
+        assert (image.width, image.height) == (640, 480)
+        assert 0 <= image.age_s <= backend.camera_max_age_s
+        assert abs(time.time() - image.stamp) < 1
+        assert len(image.jpeg) < 48 * 1024
+        decoded = cv2.imdecode(np.frombuffer(image.jpeg, np.uint8), cv2.IMREAD_COLOR)
+        assert decoded.shape == (480, 640, 3)
+        assert np.allclose(decoded[0, 0], [0, 0, 255], atol=3)
+        assert backend.images()["wrist"].image[0, 0].tolist() == [255, 0, 0]
+    finally:
+        backend.close()
+
+
+@pytest.mark.parametrize("then", ["wait", "close", "preview"])
 def test_a_camera_helper_that_stalls_is_killed_and_never_blocks(tmp_path, monkeypatch, then):
     import os
     import signal
@@ -631,7 +676,8 @@ def test_a_camera_helper_that_stalls_is_killed_and_never_blocks(tmp_path, monkey
     camera.open()
     proc = camera._proc
     got = []
-    reader = threading.Thread(target=lambda: got.append(camera.newest(1.0)), daemon=True)
+    read = camera.preview if then == "preview" else camera.newest
+    reader = threading.Thread(target=lambda: got.append(read(1.0)), daemon=True)
     try:
         start = time.monotonic()
         reader.start()

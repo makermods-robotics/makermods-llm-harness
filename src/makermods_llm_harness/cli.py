@@ -485,6 +485,29 @@ def cmd_sim(args) -> int:
     return serve(robot, args.address, args.run_dir)
 
 
+def cmd_ui(args) -> int:
+    from .ui import serve_panel
+
+    if not args.sim:
+        try:
+            serve_panel(Client(args.address), args)
+        except KeyboardInterrupt:
+            pass
+        return 0
+    robot = robots.simulated()
+    robot.cameras = {"top": "", "arm_wrist": ""}
+    robot.home = {"xyz": [0.28, 0, 0.185], "pitch": -75}
+    with Harness.open(robot) as harness:
+        harness.step({"action": "home"}, images=False)
+        session = PrivateSession(harness)
+        try:
+            with Lifecycle(harness, session.server) as life:
+                serve_panel(session.client, args)
+        finally:
+            session.cleanup()
+        return life.code
+
+
 # ── robot ──
 def cmd_robot_init(args) -> int:
     if args.name in robots.robot_names() and not args.force:
@@ -982,6 +1005,15 @@ def build_parser() -> _Parser:
     q = sub.add_parser("sim", parents=[session, sim_options], help="serve a simulator robot; no robot file needed")
     q.add_argument("--mujoco", action="store_true", help="MuJoCo physics instead of the kinematic simulator")
     q.set_defaults(func=cmd_sim)
+
+    q = sub.add_parser("ui", help="open a local two-camera control panel for one arm")
+    source = q.add_mutually_exclusive_group()
+    source.add_argument("--address", help="session address (default: the running local session)")
+    source.add_argument("--sim", action="store_true", help="use a private simulated Metal arm and two cameras")
+    q.add_argument("--top", default="top", help="overhead camera name (default: top)")
+    q.add_argument("--wrist", help="wrist camera name (default: <arm>_wrist or wrist)")
+    q.add_argument("--port", type=int, default=8765, help="loopback HTTP port (default: 8765)")
+    q.set_defaults(func=cmd_ui)
 
     q = sub.add_parser("op", parents=[_CLIENT], help="send one action or session request; print the observation",
                        epilog=VOCABULARY, formatter_class=argparse.RawDescriptionHelpFormatter)

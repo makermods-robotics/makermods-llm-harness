@@ -26,6 +26,8 @@ SAMPLE_M = 0.01             # spacing of the points sampled along the links for 
 LINKS_AFTER = (2, 3, 4, 5, 6)    # joints whose child-link origins are tracked (drawing: all; envelope: from 3)
 MONITORED_AFTER = (3, 4, 5, 6)   # joints whose child-link origins the envelope watches, besides the tool point
 VERTICAL = math.sin(math.radians(0.5))   # |cos pitch| below this counts as pointing straight up or down
+ROUNDING_M = math.sqrt(3) * 0.00005     # xyz rounded to 0.1 mm per coordinate
+ROUNDING_RAD = math.sqrt(2) * math.radians(0.05)  # pitch and yaw rounded to 0.1 deg
 
 
 @dataclass(frozen=True)
@@ -292,11 +294,38 @@ class ArmModel:
         q0 = np.asarray(q0, dtype=float)
         return np.asarray(self._solve(q0, self.base_from_world @ np.asarray(goal, dtype=float)).q, dtype=float)
 
+    def _roll_path(self, q0, start, target, lo, hi, speed, rate) -> Optional[np.ndarray]:
+        """Use the last joint alone when the tool point and pointing axis stay fixed."""
+        if self.joint_names[-1] != "wrist_roll" or np.linalg.norm(start[:3, 3] - target[:3, 3]) > ROUNDING_M:
+            return None
+        if not np.allclose(start[:3, 2:], target[:3, 2:], rtol=0, atol=1e-10):
+            # A target copied from an observation carries rounded world coordinates and angles.
+            world = self.world_from_base @ start
+            pitch, yaw, _ = angles_from_rotation(world[:3, :3])
+            rounded = self.pose_from_angles(np.round(world[:3, 3], 4), math.radians(round(math.degrees(pitch), 1)),
+                                            math.radians(round(math.degrees(yaw), 1)), 0.0)
+            if not np.allclose((self.base_from_world @ rounded)[:3, 2:], target[:3, 2:], rtol=0, atol=1e-10):
+                return None
+        turn = start[:3, :3].T @ target[:3, :3]
+        delta = math.atan2(turn[1, 0] - turn[0, 1], turn[0, 0] + turn[1, 1])
+        direction = self.chain.jacobian(q0)[3:, -1] @ start[:3, 2]
+        q1 = q0.copy()
+        q1[-1] += math.copysign(1.0, direction) * delta
+        if not lo[-1] <= q1[-1] <= hi[-1]:
+            return None
+        position, angle = pose_error(self.chain.fk(q1), target)
+        if position > ROUNDING_M or angle > ROUNDING_RAD:
+            return None
+        path = self.plan_joint_path(q0, q1, speed, rate)
+        poses, _ = self.chain.fk_jacobian_many(path)
+        if np.allclose(poses[:, :3, 2:], start[:3, 2:], rtol=0, atol=1e-10):
+            return path
+        return None
+
     def plan_tool_path(self, q0, goal, speed_rad_s: float, rate_hz: float) -> np.ndarray:
-        """(T, 6) joints moving the tool point in a straight line to ``goal`` (4x4, world), minimum jerk, solved
-        tick by tick by the SDK trajectory IK with no joint faster than ``speed_rad_s``, then finished with a short
-        joint move onto the exact IK solution. Unreachable when the path cannot end within POSE_TOL_M and
-        POSE_TOL_DEG of the goal within the joint limits."""
+        """(T, 6) minimum-jerk straight path to ``goal`` (4x4, world), with no joint faster than ``speed_rad_s``.
+        A stationary roll uses the wrist alone. Other paths use SDK trajectory IK and a final correction.
+        Unreachable when the path cannot end within POSE_TOL_M and POSE_TOL_DEG inside the joint limits."""
         q0 = np.asarray(q0, dtype=float)
         target = self.base_from_world @ np.asarray(goal, dtype=float)
         ik = self.ik
@@ -304,6 +333,9 @@ class ArmModel:
         end = self._solve(q0, target)
         start = self.chain.fk(q0)
         speeds = np.minimum(ik.max_velocity, speed_rad_s)
+        roll = self._roll_path(q0, start, target, lo, hi, speeds[-1], rate_hz)
+        if roll is not None:
+            return roll
         seconds = max(MIN_SECONDS, 1.25 * float(np.max(1.875 * np.abs(np.asarray(end.q) - q0) / speeds)))
         # The IK is solved at a coarse rate (PLAN_STEP per tick at most) and interpolated to rate_hz.
         plan_hz = min(rate_hz, speed_rad_s / PLAN_STEP)

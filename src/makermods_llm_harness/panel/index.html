@@ -1,0 +1,128 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Arm control · MakerMods</title>
+  <link rel="stylesheet" href="/panel.css">
+  <script defer src="/guides.js"></script>
+  <script defer src="/panel.js"></script>
+</head>
+<body>
+  <header><div class="bar">
+    <div class="brand">
+      <svg class="logo" viewBox="0 0 32 32" aria-hidden="true"><path d="M3 28h16M6 28v-4a5 5 0 0 1 10 0v4M8 20l-3-9m8 8-2-8m-1-7 11 3m-10 3 9 3m5 0 1 4m-5 6-1-4 5-3 5 1 1 4"/><circle cx="8" cy="8" r="4"/><circle cx="23" cy="10" r="3.5"/></svg>
+      <b>MakerMods</b><span class="slash">/</span><h1>Arm control</h1>
+    </div>
+    <div class="identity"><span id="mode">Connecting</span><span id="name"></span></div>
+    <button id="setup" aria-expanded="false" aria-controls="guides">Check cameras</button>
+    <button id="stop" title="Stop motion and hold position (Esc)"><span></span>Stop · hold<span class="kbd">Esc</span></button>
+  </div></header>
+  <main>
+    <section id="guides" hidden>
+      <div><b>1 · Verify sources with motors off</b>
+        <p id="sources"></p>
+        <p>Have someone cover each lens in turn. Confirm the wrist camera is mounted on the controlled arm. A profile name alone cannot verify the side.</p>
+        <label><input id="confirmed" type="checkbox"> I verified both mounts and feeds</label>
+      </div>
+      <div><b>2 · Match the raw image directions</b>
+        <p>Use known landmarks. Top axes follow the base. Wrist +X spans the jaws and +Y is perpendicular to it. Set wrist directions only if the camera rolls with the jaws. The arrows estimate base motion near image center. Leave unknowns blank.</p>
+        <div id="directions"></div>
+      </div>
+      <div><b>3 · Mark the jaw midpoint</b>
+        <p>Click between the visible jaw tips in the wrist image. The marker is a visual reference at that depth. Fisheye distortion changes the scale. Check alignment in both views.</p>
+        <button id="resetGuides">Reset guides</button>
+      </div>
+    </section>
+    <div class="grid views">
+      <div class="monitor">
+        <section class="cameras" aria-label="Live cameras">
+          <figure>
+            <figcaption><span class="number">01</span> Top <small></small><span class="feed">Waiting</span></figcaption>
+            <div class="image"><img alt="Overhead view of the workspace" hidden><canvas aria-hidden="true"></canvas><span>Waiting for camera</span></div>
+            <div class="caption"></div>
+          </figure>
+          <figure>
+            <figcaption><span class="number">02</span> Wrist <small></small><span class="feed">Waiting</span></figcaption>
+            <div class="image"><img alt="Wrist view along the gripper" hidden><canvas aria-hidden="true"></canvas><span>Waiting for camera</span></div>
+            <div class="caption"></div>
+          </figure>
+        </section>
+        <section class="status" aria-label="Arm status">
+          <strong id="connection">Connecting</strong>
+          <div id="feedback" role="status">Waiting for both views…</div>
+          <div class="stats"><span id="motors">Motors —</span><span>Clearance <b id="clearance">—</b></span></div>
+        </section>
+      </div>
+      <aside>
+        <h2>Tool pose <span id="timing">Awaiting state</span></h2>
+        <progress id="path" max="1" value="0" aria-label="Planned path sent"></progress>
+        <table aria-label="Tool pose in world coordinates">
+          <thead><tr><th>World</th><th>Live</th><th>Target</th><th>To go</th></tr></thead>
+          <tbody id="pose"></tbody>
+        </table>
+        <p id="residual">XYZ in mm · angles in degrees</p>
+        <div id="advice">Clearance is the lowest modeled point above the table. Objects and tray are excluded.</div>
+      </aside>
+    </div>
+    <section class="toolbar" aria-label="Travel settings">
+      <label>Joint cap <select id="speed"><option value="">Auto</option><option value="10">10°/s</option><option value="5">5°/s</option></select></label>
+      <span id="limits"></span>
+      <label><input id="queue" type="checkbox" disabled> Queue in clear space</label>
+      <span id="prediction">Single steps</span>
+      <button id="resume" hidden>Resume</button>
+      <button id="clear" hidden>Clear pending</button>
+    </section>
+    <section class="target" aria-label="Check a direct target">
+      <strong>Check a target</strong>
+      <select aria-label="Target direction" id="axis">
+        <option value="down">Point down −90°</option>
+        <option value="x">X shift · mm</option><option value="y">Y shift · mm</option><option value="z">Z shift · mm</option>
+        <option value="pitch">Pitch by °</option><option value="yaw">Yaw by °</option><option value="roll">Roll by °</option>
+      </select>
+      <input id="amount" type="number" step="1" min="-180" max="180" value="30" aria-label="Signed amount" hidden>
+      <button id="check" disabled>Preview</button>
+      <span id="plan">Preview the time, joint limit and a smaller step if needed.</span>
+      <button id="apply" hidden disabled>Move</button>
+    </section>
+    <section class="grid deck" aria-label="Arm controls">
+      <article id="move">
+        <h2><svg viewBox="0 0 24 24"><path d="M12 2v20m-4-4 4 4 4-4M8 6l4-4 4 4M2 12h20m-4-4 4 4-4 4M6 8l-4 4 4 4"/></svg>Move<span>Base axes · mm per click</span></h2>
+        <div class="rows"></div>
+        <p>Z− checks contact. Use 5°/s near objects. Queue X, Y and Z+ only in clear space.</p>
+      </article>
+      <article id="rotate">
+        <h2><svg viewBox="0 0 24 24"><path d="M7 4a9 9 0 1 1-4 10M2 5h6v6"/></svg>Rotate · ° per click
+          <button data-command="down" class="preset" disabled>↓ Point down <b>−90°</b></button>
+        </h2>
+        <div class="rows"></div>
+        <p id="angleNote">Pitch tilts, yaw turns, roll twists the jaws.</p>
+      </article>
+      <article class="grip">
+        <h2><svg viewBox="0 0 24 24"><path d="M12 2v6M6 8h12l3 6-4 7m-10 0-4-7 3-6"/></svg>Gripper<span id="opening">—</span></h2>
+        <progress id="gap" value="0" max="1" aria-label="Measured opening"></progress>
+        <div id="grasp">No grasp evidence</div>
+        <p id="jawNote">Check jaw depth in both views before closing.</p>
+        <div class="pair">
+          <button data-command="open" disabled><svg viewBox="0 0 24 24"><path d="M2 5v14M22 5v14M11 12H5l3-3m-3 3 3 3m5-3h6l-3-3m3 3-3 3"/></svg>Open</button>
+          <button data-command="close" disabled><svg viewBox="0 0 24 24"><path d="M9 5v14M15 5v14M1 12h6l-3-3m3 3-3 3m19-3h-6l3-3m-3 3 3 3"/></svg>Close</button>
+        </div>
+        <div class="pair poses">
+          <button data-command="home" disabled>Home<small>Enable + move</small></button>
+          <button data-command="rest" disabled>Rest<small>Park &amp; motors off</small></button>
+        </div>
+        <p>Release over support before Rest. Stop holds with motors on.</p>
+      </article>
+    </section>
+    <details><summary>Pick, carry and recover · controls explained</summary>
+      <ol>
+        <li><b>Align above the object</b><p>Check the camera mapping. Open where the jaws can spread freely. Use X and Y to put the object between the fingers in both views. Prefer wider turns high above the table.</p></li>
+        <li><b>Set the approach</b><p>Pitch− tilts the tips down. Yaw+ turns the heading from world +X toward +Y. Roll twists the fingers around their pointing axis and turns anything held. At −90°, roll+ and yaw− turn alike. Use one.</p></li>
+        <li><b>Descend in single steps</b><p id="lower">Clearance measures the lowest modeled arm or jaw point above the calibrated table. It excludes the object and tray. Contact means the arm stopped following a descent. Hold, inspect and back away before realigning.</p></li>
+        <li><b>Check, lift and release</b><p>A gap after closing suggests a grasp. Verify with a small test lift. If empty, check for snags and lift clear before reopening. If short, inspect the load and obstruction before another small step. Release over the tray, then Rest.</p></li>
+      </ol>
+    </details>
+    <footer><span id="hint">Keep the physical power switch within reach. Stop requests a hold.</span><span id="safety">Verify the workspace before every move.</span></footer>
+  </main>
+</body>
+</html>
