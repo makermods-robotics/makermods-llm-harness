@@ -273,6 +273,23 @@ a new session with `llm-harness serve --resume`; step numbers carry on.
 
 ## Operator
 
+### Continuous video
+
+By default, `serve` (including `--read-only`), `run` and `mcp` record every real camera they open.
+Use `--no-record` to keep only the usual snapshots. Clients using `--connect` inherit the running
+session's setting. Simulators, calibration and `robot check` do not start video recording.
+
+Each camera helper prints its output path on stderr. Check for one `Recording` line per camera.
+The files are silent MP4s under `<run>/videos/<session>/`, for example `01-top-0001.mp4`.
+A resumed session gets a fresh directory. Each camera samples its latest frame at 30 fps on a common
+clock. Slower feeds can repeat frames. A feed over one second stale appears black until it recovers.
+
+Recording continues through idle time and rest. Every five minutes each helper closes the current
+part and starts the next. End the session with `llm-harness op quit` or Ctrl-C to finalize the last
+part before playback. A forced shutdown can lose the current part. The helper reports a recording
+error on stderr if it cannot open the encoder, falls over two seconds behind or sees less than 512 MiB
+of free space. Other cameras and arm control continue.
+
 ### Starting a session on a real robot
 
 ```bash
@@ -282,8 +299,9 @@ llm-harness serve --robot bench
 ```
 
 `robot check` prints per arm whether its motors are on, off or not known, how far it stands from its recorded rest
-pose, and the table height; it exits 1 and lists the problems when an arm reports a fault (torque left on by another
-program counts) or a camera gives no image. The images are in `<home>/checks/`. `serve --read-only` lets an agent look
+pose, and the table height. It exits 1 for an arm fault, a missing camera image, or a joint more than 5 deg from
+its recorded rest pose when torque is off or unknown. Check the arm's adapter and rest support if that joint is
+out of range. The images are in `<home>/checks/`. `serve --read-only` lets an agent look
 (`observe`, `wait`) without moving anything. `serve --address PATH` and `op --address PATH` run more than one session
 side by side; the socket's directory must belong to you and be closed to others (`chmod 700`).
 

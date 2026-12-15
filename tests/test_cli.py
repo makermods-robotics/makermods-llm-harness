@@ -210,11 +210,11 @@ def test_serve_resume_continues_the_step_count_and_read_only(serve, op, address)
     assert code == 1 and "read-only" in out
 
 
-def test_no_robot_and_no_run_to_resume(capsys):
+def test_no_robot_and_no_run_to_resume(capsys, address):
     assert main(["serve"]) == 2
     assert "robot init" in capsys.readouterr().err
     assert main(["robot", "init", "simbot", "--sim"]) == 0
-    assert main(["serve", "--resume", "--address", "unused"]) == 2
+    assert main(["serve", "--resume", "--address", address]) == 2
     assert "no earlier run of simbot" in capsys.readouterr().err
 
 
@@ -264,6 +264,21 @@ def test_robot_list_show_and_check(tmp_path, capsys, monkeypatch):
     monkeypatch.setattr(Robot, "open_backend", lambda self: faulty)
     assert main(["robot", "check", "--out", str(tmp_path / "check2")]) == 1
     assert "PROBLEMS: arm right fault" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("degrees, expected", [(5.0, 0), (7.4, 1)])
+def test_robot_check_flags_an_arm_too_far_from_rest_to_enable(tmp_path, capsys, monkeypatch, degrees, expected):
+    class OffsetRest(SimBackend):
+        def read(self):
+            states = super().read()
+            states["left"].rest_q[0] = math.radians(degrees)
+            return states
+
+    assert main(["robot", "init", "bench", "--sim", "--arm", "metal", "--arms", "left", "right"]) == 0
+    monkeypatch.setattr(Robot, "open_backend", lambda self: OffsetRest(self.arm_infos()))
+    assert main(["robot", "check", "bench", "--out", str(tmp_path / "check")]) == expected
+    summary = capsys.readouterr().out.splitlines()[-1]
+    assert summary == ("PROBLEMS: arm left outside rest pose (shoulder_pan exceeds 5 deg)" if expected else "OK")
 
 
 def test_robot_check_reports_an_uncalibrated_arm_and_a_silent_camera(tmp_path, capsys, monkeypatch):
@@ -487,14 +502,14 @@ def test_rest_pose_capture_asks_unless_yes_and_refuses_a_pose_far_past_a_limit(t
     assert "shoulder_lift rests 6.0 deg past its limit" in capsys.readouterr().err
 
 
-def test_resume_refuses_another_robots_episode(tmp_path, capsys):
+def test_resume_refuses_another_robots_episode(tmp_path, capsys, address):
     assert main(["robot", "init", "simbot", "--sim"]) == 0
     assert main(["robot", "init", "other", "--sim"]) == 0
     from makermods_llm_harness.log import EpisodeLog
     log = EpisodeLog(tmp_path / "run")
     log.start("other", ["arm"], [], {}, {})
     log.close()
-    assert main(["serve", "--robot", "simbot", "--resume", str(tmp_path / "run"), "--address", "unused"]) == 2
+    assert main(["serve", "--robot", "simbot", "--resume", str(tmp_path / "run"), "--address", address]) == 2
     assert "an episode of robot 'other', not 'simbot'" in capsys.readouterr().err
 
 

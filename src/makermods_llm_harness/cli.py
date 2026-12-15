@@ -298,8 +298,10 @@ def _episode_log(robot_name: str, run_dir: Optional[str] = None, resume: Optiona
     return EpisodeLog.resume(path)
 
 
-def _open_logged(robot: robots.Robot, log: EpisodeLog, **options) -> Harness:
+def _open_logged(robot: robots.Robot, log: EpisodeLog, *, record: bool = True, **options) -> Harness:
     try:
+        if record and robot.backend == "real" and robot.cameras:
+            options["backend_options"] = dict(options.get("backend_options") or {}, video_dir=log.run_dir / "videos")
         return Harness.open(robot, log=log, **options)
     except BaseException:
         log.close()
@@ -444,7 +446,7 @@ def _ask_operator(texts: dict[str, str]) -> bool:
 
 
 def serve(robot: robots.Robot, address: Optional[str] = None, run_dir: Optional[str] = None,
-          resume: Optional[str] = None, read_only: bool = False, attach: bool = False) -> int:
+          resume: Optional[str] = None, read_only: bool = False, attach: bool = False, record: bool = True) -> int:
     """Hold ``robot`` open as a session until `op quit`, Ctrl-C or SIGTERM; then rest the arms and close.
     ``attach`` takes over arms found holding with torque on from an earlier session."""
     if attach and robot.backend != "real":
@@ -454,7 +456,7 @@ def serve(robot: robots.Robot, address: Optional[str] = None, run_dir: Optional[
     try:
         ensure_free(address)
         harness = _open_logged(robot, _episode_log(robot.name, run_dir, resume), read_only=read_only,
-                               backend_options={"attach": True} if attach else None)
+                               record=record, backend_options={"attach": True} if attach else None)
     except BaseException:
         lock.release()
         raise
@@ -475,7 +477,7 @@ def serve(robot: robots.Robot, address: Optional[str] = None, run_dir: Optional[
 
 
 def cmd_serve(args) -> int:
-    return serve(robots.load(args.robot), args.address, args.run_dir, args.resume, args.read_only, args.attach)
+    return serve(robots.load(args.robot), args.address, args.run_dir, args.resume, args.read_only, args.attach, args.record)
 
 
 def cmd_sim(args) -> int:
@@ -542,6 +544,7 @@ def cmd_robot_check(args) -> int:
     out = Path(args.out).expanduser() if args.out else \
         robots.home() / "checks" / f"{time.strftime('%Y%m%d-%H%M%S')}-{robot.name}"
     stored = load_calibration(robot.name)
+    rest_errors = []
     with Harness.open(robot, read_only=True, image_dir=out) as harness:
         obs = _first_look(harness)
         print(harness.describe() + "\n\n" + obs.text())
@@ -560,7 +563,12 @@ def cmd_robot_check(args) -> int:
             if state.rest_q is None:
                 rest = f"rest pose not recorded: run `llm-harness calibrate --robot {robot.name} --arm {name} --rest`"
             else:
-                rest = f"{math.degrees(np.max(np.abs(state.q - state.rest_q))):.1f} deg from its rest pose"
+                offset = np.abs(state.q - state.rest_q)
+                j = int(np.argmax(offset))
+                rest = f"{math.degrees(offset[j]):.1f} deg from its rest pose"
+                if state.enabled is not True and offset[j] > math.radians(REST_TOLERANCE_DEG):
+                    joint = harness.models[name].joint_names[j]
+                    rest_errors.append(f"arm {name} outside rest pose ({joint} exceeds {REST_TOLERANCE_DEG:g} deg)")
             print(f"arm {name}: hottest motor {temperature}; motors {torque}; {rest}; {calibration}")
             note = None if state.rest_q is None else harness.envelopes[name].rest_note(state.rest_q)
             if note:
@@ -575,9 +583,9 @@ def cmd_robot_check(args) -> int:
         print(f"camera {name}: {error}")
     faults = {n: a.fault for n, a in obs.arms.items() if a.fault}
     print(f"images in {out}")
-    print("OK" if not faults and not errors else
-          "PROBLEMS: " + ", ".join([f"arm {n} fault" for n in faults] + [f"camera {n}" for n in errors]))
-    return 1 if faults or errors else 0
+    problems = [f"arm {n} fault" for n in faults] + [f"camera {n}" for n in errors] + rest_errors
+    print("PROBLEMS: " + ", ".join(problems) if problems else "OK")
+    return 1 if problems else 0
 
 
 def cmd_keep_out(args) -> int:
@@ -785,7 +793,7 @@ def _target(args):
         robot = robots.simulated("mujoco" if args.mujoco else "sim", args.arm, args.arms)
     else:
         robot = robots.load(args.robot)
-    harness = _open_logged(robot, EpisodeLog(new_run_dir(robot.name)))
+    harness = _open_logged(robot, EpisodeLog(new_run_dir(robot.name)), record=args.record)
     print(f"run directory {harness.log.run_dir}", file=sys.stderr)
     try:
         session = PrivateSession(harness)
@@ -968,6 +976,8 @@ def build_parser() -> _Parser:
                         "leads from where they hold to rest; rest them first")
     q.add_argument("--resume", nargs="?", const="", metavar="RUN_DIR",
                    help="continue an earlier episode (default: this robot's latest run)")
+    recording_help = "record continuous video from every real camera opened here (default: on)"
+    q.add_argument("--record", action=argparse.BooleanOptionalAction, default=True, help=recording_help)
     q.set_defaults(func=cmd_serve)
     q = sub.add_parser("sim", parents=[session, sim_options], help="serve a simulator robot; no robot file needed")
     q.add_argument("--mujoco", action="store_true", help="MuJoCo physics instead of the kinematic simulator")
@@ -995,6 +1005,7 @@ def build_parser() -> _Parser:
     q.set_defaults(func=cmd_py)
 
     target = argparse.ArgumentParser(add_help=False, parents=[sim_options])
+    target.add_argument("--record", action=argparse.BooleanOptionalAction, default=True, help=recording_help)
     which = target.add_mutually_exclusive_group()
     which.add_argument("--robot", help="robot name (default: the only robot)")
     which.add_argument("--sim", action="store_true", help="the kinematic simulator")

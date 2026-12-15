@@ -12,8 +12,11 @@ from __future__ import annotations
 import importlib
 import logging
 import math
+import re
+import tempfile
 import threading
 import time
+from pathlib import Path
 from typing import Mapping, Optional
 
 import numpy as np
@@ -37,7 +40,7 @@ class RealBackend(Backend):
     def __init__(self, arm_type: str, arm_specs: Mapping[str, dict], camera_ids: Mapping[str, str],
                  infos: list[ArmInfo], *, rest_q: Optional[Mapping[str, object]] = None,
                  arms: Optional[Mapping[str, object]] = None, cameras: Optional[Mapping[str, object]] = None,
-                 camera_max_age_s: float = 1.0, attach: bool = False):
+                 camera_max_age_s: float = 1.0, attach: bool = False, video_dir: Optional[Path] = None):
         rig = importlib.import_module(f"{arm_type}_arm.rig")
         self.cli = f"{arm_type}-arm"
         self._infos = list(infos)
@@ -77,6 +80,27 @@ class RealBackend(Backend):
                 self._cameras[name] = camera
             except Exception as e:
                 self.camera_errors[name] = f"camera {name} did not open: {e}"
+
+        if video_dir is not None and cameras:
+            for error in self.camera_errors.values():
+                log.warning("No video: %s", error)
+            if self._cameras:
+                self._record(video_dir)
+
+    def _record(self, video_dir: Path) -> None:
+        try:
+            video_dir.mkdir(exist_ok=True)
+            folder = Path(tempfile.mkdtemp(prefix=time.strftime("%Y%m%d-%H%M%S-"), dir=video_dir))
+        except OSError as exc:
+            log.warning("Cannot create video directory: %s", exc)
+            return
+        start = time.monotonic()
+        for index, (name, camera) in enumerate(self._cameras.items(), 1):
+            label = re.sub(r"[^a-zA-Z0-9_-]", "_", name)[:80]
+            try:
+                camera.record(folder / f"{index:02d}-{label}", start)
+            except Exception as exc:
+                log.warning("Cannot record camera %s: %s", name, exc)
 
     @classmethod
     def from_robot(cls, robot, **kwargs) -> "RealBackend":
@@ -313,6 +337,9 @@ class RealBackend(Backend):
         outcomes = self._group_of(off).close()
         for name, outcome in outcomes.items():
             self.closed_as[name] = "released" if outcome == "unknown" and name in self._released else outcome
+        for camera in self._cameras.values():
+            if hasattr(camera, "request_close"):
+                camera.request_close()
         for camera in self._cameras.values():
             camera.close()
         return dict(self.closed_as)
